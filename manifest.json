@@ -1,0 +1,94 @@
+{
+  "id": "plamo-browser-translate",
+  "name": "PLaMo 3 Translate",
+  "version": "1.0.1",
+  "apiVersion": 3,
+  "description": "Translates with a PLaMo 3 Translate server on your own machine. Start the server first: [setup guide](https://github.com/kui/plamo-browser-translate#readme)",
+  "descriptionI18n": {
+    "ja": "PC で動かした PLaMo 3 Translate で翻訳します。先にサーバーを起動してください: [使い方](https://github.com/kui/plamo-browser-translate#readme)"
+  },
+  "freeTier": "free",
+  "permissions": { "endpointFields": ["baseUrl"] },
+  "services": [
+    {
+      "id": "translation",
+      "name": "Translation",
+      "nameI18n": { "ja": "翻訳" },
+      "capabilities": {
+        "translate": {
+          "handler": "translate",
+          "batch": { "supported": false },
+          "inputModalities": ["text"],
+          "outputModes": ["complete"]
+        }
+      },
+      "settings": [
+        {
+          "key": "baseUrl",
+          "label": "Server URL",
+          "labelI18n": { "ja": "サーバーの URL" },
+          "type": "text",
+          "defaultValue": "http://127.0.0.1:21434/v1",
+          "required": true
+        },
+        {
+          "key": "easyJapanese",
+          "label": "Use Easy Japanese when translating into Japanese",
+          "labelI18n": { "ja": "日本語への翻訳を、やさしい日本語にする" },
+          "type": "boolean",
+          "defaultValue": false
+        }
+      ],
+      "defaultPrompts": {
+        "nobatch": [
+          {
+            "id": "source-only",
+            "name": "Source text only",
+            "nameI18n": { "ja": "原文だけを送る" },
+            "protocol": "text",
+            "userPrompt": "{{text}}"
+          }
+        ],
+        "batch": [
+          {
+            "id": "numbered-source",
+            "name": "Numbered source text only (used by the service test)",
+            "nameI18n": { "ja": "番号を付けた原文だけを送る（機能テスト用）" },
+            "protocol": "line",
+            "userPrompt": "{{segments}}"
+          }
+        ]
+      },
+      "implementation": {
+        "kind": "declarative",
+        "rules": {
+          "format": "protocol",
+          "handlers": {
+            "translate": {
+              "protocol": "openai-chat-completions",
+              "task": "translate",
+              "request": {
+                "baseUrl": { "$ref": "config.baseUrl" },
+                "model": "plamo-3-translate",
+                "parameters": {
+                  "chat_template_kwargs": {
+                    "target_lang": { "$ref": "input.targetLanguage" },
+                    "source_lang": {
+                      "$ref": "input.sourceLanguage",
+                      "omitIfEmpty": true,
+                      "omitValues": ["auto"]
+                    },
+                    "easy_japanese": { "$ref": "config.easyJapanese" }
+                  },
+                  "temperature": 0,
+                  "max_tokens": 8192,
+                  "stop": ["<|plamo:tag|>", "<|plamo:bos|>"]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,155 +1,171 @@
-// KISS Translator と同じ方法（Sval サンドボックスで `exports.reqHook = <source>`）でフックを読み込み、
-// フック単体の振る舞い、インポート用ファイルの中身、起動中の llama-server との往復を確かめる。
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+// manifest.json を KISS Translator 本体のコードで読み込み、KISS と同じ経路で llama-server に翻訳させる。
+// 使い方: bun run verify             起動中のサーバーで翻訳する（URL で接続先を変える）
+//         bun run verify --offline   サーバーを使わず、送る内容だけを確かめる
+// KISS_REF に KISS Translator のタグやブランチを指定すると、その版で確かめる。ブランチは毎回取得し直す。
+import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import Sval from "sval";
 
-type ReqHook = (args: { url: string; texts: string[]; fromLang: string; toLang: string }) => Promise<{
-  url: string;
-  method: string;
-  headers: Record<string, string>;
-  body: { messages: [{ content: string }]; chat_template_kwargs: unknown };
-}>;
-type ResHook = (args: { res: unknown }) => Promise<{ translations: [[string]] }>;
-type Setting = { transApis: { apiSlug: string; reqHook: string; resHook: string }[] };
-type Case = {
-  fromLang: string;
-  toLang: string;
-  text: string;
-  kwargs: Record<string, string>;
-  lang: (translation: string) => boolean;
-  hook?: ReqHook;
+type Instance = { useBatchFetch?: boolean; pluginConfig: Record<string, unknown> };
+type Kiss = {
+  package: { parseProviderJson(input: string): { manifest: { services: { id: string }[] }; implementations: Record<string, unknown> } };
+  instances: { createServiceInstance(manifest: unknown, serviceId: string, rules: unknown, config: Record<string, unknown>, slug: string): Instance };
+  prompts: {
+    translationOptions(instance: Instance): Record<string, unknown>;
+    withDefaultPromptInput(instance: Instance, capability: string, input: unknown): unknown;
+  };
+  testInput: {
+    createTestInput(capability: string, text: string): object;
+    applyTestPrompt(capability: string, input: object, instance: Instance): unknown;
+  };
+  runtime: { invokeInstance(instance: Instance, capability: string, input: unknown, options: object): { result: Promise<{ items: { text: string }[] }> } };
+  languages: { OPT_LANGS_TO: [string, string][] };
 };
+type Sent = { path: string; body: Record<string, unknown> };
 
 const offline = process.argv.slice(2).includes("--offline");
-const url = process.env.URL || "http://127.0.0.1:21434/v1/chat/completions";
-const source = (file: string) => Bun.file(join(import.meta.dir, file)).text();
-const compile = <T>(name: string, code: string): T => {
-  const interp = new Sval({ ecmaVer: "latest", sourceType: "script", sandBox: true });
-  interp.run(`exports.${name} = ${code}`);
-  return interp.exports[name] as T;
+const baseUrl = process.env.URL || "http://127.0.0.1:21434/v1";
+const kissRef = process.env.KISS_REF || "v2.2.10";
+// bun の fetch は 127.0.0.1 宛てでも HTTP_PROXY を使う。
+process.env.NO_PROXY = [process.env.NO_PROXY, "127.0.0.1"].filter(Boolean).join(",");
+
+function cloneKiss(): string {
+  const cache = join(import.meta.dir, "..", "node_modules", ".cache");
+  const dir = join(cache, `kiss-translator-${kissRef.replaceAll("/", "-")}`);
+  if (existsSync(dir) && /^v\d/.test(kissRef)) return dir;
+  mkdirSync(cache, { recursive: true });
+  const temporary = `${dir}.${process.pid}`;
+  const { exitCode } = Bun.spawnSync(
+    ["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1", "--branch", kissRef,
+      "https://github.com/fishjar/kiss-translator.git", temporary],
+    { stdio: ["ignore", "inherit", "inherit"] },
+  );
+  if (exitCode !== 0) {
+    rmSync(temporary, { recursive: true, force: true });
+    process.exit(1);
+  }
+  rmSync(dir, { recursive: true, force: true });
+  renameSync(temporary, dir);
+  return dir;
+}
+
+const providers = join(cloneKiss(), "src", "providers");
+const kiss: Kiss = {
+  package: await import(join(providers, "package.js")),
+  instances: await import(join(providers, "instances.js")),
+  prompts: await import(join(providers, "defaultPrompts.js")),
+  testInput: await import(join(providers, "testInput.js")),
+  runtime: await import(join(providers, "runtime.js")),
+  languages: await import(join(providers, "sdk", "languageDictionary.js")),
 };
-const reqHook = compile<ReqHook>("reqHook", await source("request-hook.js"));
-const resHook = compile<ResHook>("resHook", await source("response-hook.js"));
-// ja(easy) の行のコメントを外したフック。コメントのままだと壊れても気づけないので、ここで実行する。
-const easyReqHook = compile<ReqHook>("reqHook", (await source("request-hook.js")).replace('// if (target === "ja")', 'if (target === "ja")'));
+const { manifest, implementations } = kiss.package.parseProviderJson(await Bun.file(join(import.meta.dir, "..", "manifest.json")).text());
+const service = manifest.services[0]!.id;
+
+async function translate(text: string, fromLang: string, toLang: string, config: Record<string, unknown> = {}) {
+  const instance = kiss.instances.createServiceInstance(manifest, service, implementations[service], { baseUrl, ...config }, "verify");
+  instance.useBatchFetch = false;
+  const input = kiss.prompts.withDefaultPromptInput(instance, "translate", {
+    ...kiss.prompts.translationOptions(instance),
+    items: [{ id: "0", text }],
+    sourceLanguage: fromLang,
+    targetLanguage: toLang,
+    glossary: {},
+    context: "Page summary",
+    document: { title: "Page title", description: "", summary: "", url: "" },
+    textFormat: "text",
+  });
+  const { items } = await kiss.runtime.invokeInstance(instance, "translate", input, {}).result;
+  return items[0]!.text;
+}
+
+// KISS の設定画面の「テストを実行」は、一括翻訳に対応しないサービスにも一括翻訳の形で中国語への翻訳を送る。
+async function runServiceTest(text: string) {
+  const instance = kiss.instances.createServiceInstance(manifest, service, implementations[service], { baseUrl }, "verify");
+  instance.useBatchFetch = true;
+  const input = kiss.testInput.applyTestPrompt("translate", kiss.testInput.createTestInput("translate", text), instance);
+  const { items } = await kiss.runtime.invokeInstance(instance, "translate", input, {}).result;
+  return items[0]!.text;
+}
 
 let failed = 0;
 const check = (ok: boolean, label: string, detail = "") => {
   if (!ok) failed++;
   console.log(`${ok ? "OK  " : "FAIL"} ${label}${detail ? `\n     ${detail}` : ""}`);
 };
-const rejects = async (fn: () => Promise<unknown>, message = /./) => {
-  try {
-    await fn();
-    return false;
-  } catch (e) {
-    return message.test(String(e));
-  }
-};
+const failure = (action: Promise<unknown>) => action.then(() => undefined, (error: unknown) => String(error));
 
-// KISS Translator v2.1.1 の翻訳先（OPT_LANGS_TO）。このうち PLaMo 3 Translate の対応表にない 11 言語は、
-// 送ると別の言語で返ってくるので、フックが拒否しなければならない。
-const unsupported = ["cs", "da", "el", "fi", "mt", "nb", "pt", "ro", "sv", "tr", "uk"];
-const kissTargets = [
-  "ar", "bg", "ca", "cs", "da", "de", "el", "en", "es", "et", "fa", "fi", "fr", "hi", "hr", "hu", "id", "it", "ja",
-  "ko", "lv", "ms", "mt", "nb", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "ta", "te", "th", "tr", "uk", "vi",
-  "zh-CN", "zh-TW",
-];
-const wrongly = [];
-for (const toLang of kissTargets) {
-  const threw = await rejects(() => reqHook({ url, texts: ["Hello."], fromLang: "auto", toLang }));
-  if (threw !== unsupported.includes(toLang)) wrongly.push(toLang);
-}
-check(wrongly.length === 0, `reject exactly the ${unsupported.length} unsupported KISS targets`, wrongly.length ? `wrong: ${wrongly.join(", ")}` : "");
-check(
-  await rejects(() => resHook({ res: { choices: [{ finish_reason: "length", message: { content: "途中まで" } }] } }), /cut off/),
-  "reject a translation cut off at the token limit",
-);
-
-const reply = (content: string) => ({ res: { choices: [{ finish_reason: "stop", message: { content } }] } });
-const trimmed = await resHook(reply("  訳文\n"));
-check(JSON.stringify(trimmed.translations) === JSON.stringify([["訳文"]]), "return a finished translation", JSON.stringify(trimmed));
-
-const tagged = "PLaMo uses <|plamo:tag|> in its prompt format.";
-const escaped = (await reqHook({ url, texts: [tagged], fromLang: "auto", toLang: "ja" })).body.messages[0].content;
-const restored = (await resHook(reply(escaped))).translations[0][0];
-check(!escaped.includes("<|plamo:") && restored === tagged, "escape <|plamo: in the request and restore it in the response", `sent ${escaped}\n     got ${restored}`);
-
-const buildImport = async (args: string[], output: string): Promise<Setting> => {
-  const run = Bun.spawnSync([process.execPath, join(import.meta.dir, "build-import.ts"), ...args, output]);
-  if (!run.success) throw new Error(`build-import ${args.join(" ")} failed: ${run.stderr}`);
-  return Bun.file(output).json();
-};
-const reqSource = (await source("request-hook.js")).trim();
-const resSource = (await source("response-hook.js")).trim();
-const hasOnePlamoApi = (setting: Setting) => {
-  const apis = setting.transApis.filter((api) => api.apiSlug === "Custom_plamo-3-translate");
-  return apis.length === 1 && apis.every((api) => api.reqHook === reqSource && api.resHook === resSource);
-};
-const dir = await mkdtemp(join(tmpdir(), "kiss-import-"));
-const added = await buildImport(["--fresh"], join(dir, "added.json"));
-const updated = await buildImport([join(dir, "added.json")], join(dir, "updated.json"));
-await rm(dir, { recursive: true });
-check(hasOnePlamoApi(added), "import file carries the PLaMo API with the current hooks");
-check(hasOnePlamoApi(updated) && updated.transApis.length === added.transApis.length, "importing again updates the PLaMo API instead of adding another");
-
-const hasKana = (s: string) => /[぀-ヿ]/.test(s);
-const hasHan = (s: string) => /[一-鿿]/.test(s);
-const cases: Case[] = [
-  {
-    fromLang: "auto", toLang: "ja", text: "Local translation keeps your data on your own machine.",
-    kwargs: { target_lang: "ja" }, lang: (s) => hasKana(s),
-  },
-  {
-    fromLang: "auto", toLang: "en", text: "国立国会図書館は、日本で唯一の国立図書館です。",
-    kwargs: { target_lang: "en" }, lang: (s) => /[a-z]/i.test(s) && !hasHan(s) && !hasKana(s),
-  },
-  {
-    fromLang: "en", toLang: "zh-CN", text: "The weather is nice today.",
-    kwargs: { target_lang: "zh-hans", source_lang: "en" }, lang: (s) => s.includes("气") && !hasKana(s),
-  },
-  {
-    fromLang: "auto", toLang: "zh-TW", text: "The weather is nice today.",
-    kwargs: { target_lang: "zh-hant" }, lang: (s) => s.includes("氣") && !hasKana(s),
-  },
-  {
-    fromLang: "pt", toLang: "ja", text: "Hoje o tempo está bom.",
-    kwargs: { target_lang: "ja" }, lang: (s) => hasKana(s),
-  },
-  {
-    fromLang: "auto", toLang: "ja", text: "PLaMo uses <|plamo:tag|> and <|plamo:msg|> in its prompt format.",
-    kwargs: { target_lang: "ja" }, lang: (s) => hasKana(s) && s.includes("<|plamo:tag|>") && s.includes("<|plamo:msg|>"),
-  },
-  {
-    fromLang: "ja", toLang: "ja", text: "地震発生時には、速やかに安全な場所へ避難してください。", hook: easyReqHook,
-    kwargs: { target_lang: "ja(easy)", source_lang: "ja" }, lang: (s) => hasKana(s) && !s.includes("速やか"),
-  },
-  {
-    fromLang: "auto", toLang: "en", text: "地震が起きました。", hook: easyReqHook,
-    kwargs: { target_lang: "en" }, lang: (s) => /[a-z]/i.test(s) && !hasKana(s),
-  },
-];
-
-for (const c of cases) {
-  const label = `${c.fromLang}->${c.toLang}`;
-  const req = await (c.hook ?? reqHook)({ url, texts: [c.text], fromLang: c.fromLang, toLang: c.toLang });
-  const sent = JSON.stringify(req.body.chat_template_kwargs);
-  const kwargsOk = sent === JSON.stringify(c.kwargs);
-  check(kwargsOk, `${label} kwargs`, kwargsOk ? "" : `sent ${sent}, want ${JSON.stringify(c.kwargs)}`);
-  if (!kwargsOk || offline) continue;
-  const res = await fetch(req.url, {
-    method: req.method,
-    headers: { ...req.headers, Origin: "chrome-extension://kiss-translator" },
-    body: JSON.stringify(req.body),
+async function captureRequest(fromLang: string, toLang: string, { config = {}, finishReason = "stop" } = {}) {
+  let sent: Sent | undefined;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: async (request) => {
+      sent = { path: new URL(request.url).pathname, body: await request.json() as Sent["body"] };
+      return Response.json({ choices: [{ finish_reason: finishReason, message: { content: "訳文" } }] });
+    },
   });
-  const json = await res.json();
-  if (!res.ok) {
-    check(false, `${label} ${sent}`, `HTTP ${res.status} ${JSON.stringify(json).slice(0, 200)}`);
-    continue;
+  const error = await failure(translate("Hello.", fromLang, toLang, { ...config, baseUrl: `${server.url.origin}/v1` }));
+  await server.stop(true);
+  if (!sent) throw new Error(`KISS sent no request: ${error}`);
+  return { ...sent, error };
+}
+
+const { baseUrl: defaultUrl } = kiss.instances.createServiceInstance(manifest, service, implementations[service], {}, "verify").pluginConfig;
+check(defaultUrl === "http://127.0.0.1:21434/v1", "default to the port that serve.ts uses", String(defaultUrl));
+const automatic = await captureRequest("auto", "ja");
+check(automatic.error === undefined, "accept a finished translation", automatic.error);
+check(automatic.path === "/v1/chat/completions", "post to the chat completions endpoint", automatic.path);
+const expected = {
+  model: "plamo-3-translate",
+  messages: [{ role: "user", content: "Hello." }],
+  stream: false,
+  chat_template_kwargs: { target_lang: "ja", easy_japanese: false },
+  temperature: 0,
+  max_tokens: 8192,
+  stop: ["<|plamo:tag|>", "<|plamo:bos|>"],
+};
+check(Bun.deepEquals(automatic.body, expected), "send only the source text and omit a source language left to be detected", JSON.stringify(automatic.body));
+const easy = await captureRequest("en", "ja", { config: { easyJapanese: true } });
+check(
+  Bun.deepEquals(easy.body, { ...expected, chat_template_kwargs: { target_lang: "ja", source_lang: "en", easy_japanese: true } }),
+  "send the source language and the Easy Japanese setting",
+  JSON.stringify(easy.body.chat_template_kwargs),
+);
+const cut = await captureRequest("auto", "ja", { finishReason: "length" });
+check(/incomplete/i.test(cut.error ?? ""), "reject a translation cut off at the token limit", cut.error);
+
+if (!offline) {
+  const hasKana = (s: string) => /[぀-ヿ]/.test(s);
+  const hasHan = (s: string) => /[一-鿿]/.test(s);
+  const cases: { label?: string; from: string; to: string; text: string; config?: Record<string, unknown>; ok: (translation: string) => boolean }[] = [
+    { from: "auto", to: "ja", text: "Local translation keeps your data on your own machine.", ok: hasKana },
+    { from: "auto", to: "en", text: "国立国会図書館は、日本で唯一の国立図書館です。", ok: (s) => /[a-z]/i.test(s) && !hasHan(s) && !hasKana(s) },
+    { from: "en", to: "zh-CN", text: "The weather is nice today.", ok: (s) => s.includes("气") && !hasKana(s) },
+    { from: "auto", to: "zh-TW", text: "The weather is nice today.", ok: (s) => s.includes("氣") && !hasKana(s) },
+    { from: "zh-CN", to: "ja", text: "今天天气很好。", ok: hasKana },
+    { from: "auto", to: "ja", text: "PLaMo uses <|plamo:tag|> and <|plamo:msg|> in its prompt format.", ok: (s) => hasKana(s) && s.includes("<\u200b|plamo:tag|>") && s.includes("<\u200b|plamo:msg|>") },
+    { label: "ignore an unsupported source language", from: "pt", to: "ja", text: "Hoje o tempo está bom.", ok: hasKana },
+    { from: "ja", to: "ja", text: "地震発生時には、速やかに安全な場所へ避難してください。", config: { easyJapanese: true }, ok: (s) => hasKana(s) && !s.includes("速やか") },
+    { from: "auto", to: "en", text: "地震が起きました。", config: { easyJapanese: true }, ok: (s) => /[a-z]/i.test(s) && !hasKana(s) },
+  ];
+  for (const { label, from, to, text, config, ok } of cases) {
+    let translation = "";
+    const error = await failure(translate(text, from, to, config).then((result) => { translation = result; }));
+    check(!error && ok(translation), `${label ? `${label}: ` : ""}${from}->${to}${config ? ` ${JSON.stringify(config)}` : ""}`, `${text}\n  => ${error ?? translation}`);
   }
-  const out = (await resHook({ res: json })).translations[0][0];
-  check(c.lang(out), `${label} ${sent}`, `${c.text}\n  => ${out}`);
+
+  for (const text of ["Hello", "The weather is nice today.\nIt will rain tomorrow."]) {
+    let translation = "";
+    const error = await failure(runServiceTest(text).then((result) => { translation = result; }));
+    check(!error && hasHan(translation) && !translation.includes("|"), "service test in the KISS settings", `${text}\n  => ${error ?? translation}`);
+  }
+
+  // モデルカードの対応表にない翻訳先。拒否しないと、別の言語の訳が正常な応答として返る。
+  const unsupported = ["cs", "da", "el", "fi", "mt", "nb", "pt", "ro", "sv", "tr", "uk"];
+  const wrong: string[] = [];
+  for (const [toLang] of kiss.languages.OPT_LANGS_TO) {
+    const error = await failure(translate("Hello.", "auto", toLang));
+    if (error?.includes("HTTP 400") !== (unsupported.includes(toLang) ? true : undefined)) wrong.push(`${toLang} (${error ?? "accepted"})`);
+  }
+  check(wrong.length === 0, "reject only the unsupported KISS target languages", wrong.join(", "));
 }
 process.exit(failed ? 1 : 0);
