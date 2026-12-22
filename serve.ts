@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, s
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-type Server = { pid: number; size: string; quant: string };
+type Server = { pid: number; size: string; quant: string; prelude: string };
 
 class Failure extends Error {}
 
@@ -21,6 +21,8 @@ const hfEndpoint = process.env.HF_ENDPOINT || "https://huggingface.co";
 const stateDir = join(homedir(), ".cache", "plamo-browser-translate");
 const modelsDir = process.env.MODELS_DIR || join(stateDir, "models");
 const stateFile = join(stateDir, `${port}.json`);
+const prelude = readFileSync(join(import.meta.dir, "template-prelude.jinja"), "utf8");
+const preludeHash = Bun.hash(prelude).toString(16);
 const lockDir = join(stateDir, `${port}.lock`);
 const logFile = join(stateDir, `${port}.log`);
 // ロックの中でするのは状態の確認とサーバーの起動だけ。保持したまま落ちた場合に備え、それより十分長く待って奪う。
@@ -133,7 +135,7 @@ async function launch(size: string, args: string[]): Promise<Server> {
   rmSync(logFile, { force: true });
   const pid = spawnServer(args);
   if (pid === undefined) throw new Failure("Could not start llama-server.");
-  const server = { pid, size, quant };
+  const server = { pid, size, quant, prelude: preludeHash };
   await Bun.write(stateFile, JSON.stringify(server));
   return server;
 }
@@ -155,6 +157,7 @@ async function start(size: string) {
   const ggufName = `plamo-3-translate-${size}-${quant}.gguf`;
   const gguf = join(dir, ggufName);
   const template = join(dir, "chat_template.jinja");
+  const servedTemplate = join(dir, "chat_template.with-prelude.jinja");
   const repo = `${hfEndpoint}/pfnet/plamo-3-translate-${size}-GGUF/resolve/main`;
   // GGUF に埋め込まれたテンプレートは古いので、同梱の chat_template.jinja を必ず使う（モデルカードの指示）。
   // -c は 4 スロットで割られる。1 スロット 16384 トークンあれば、長い段落でも入力と訳の両方が収まる。
@@ -162,7 +165,7 @@ async function start(size: string) {
     "-m", gguf,
     // ダウンロードは llama-server に任せる。中断しても次の起動で続きから再開する。
     ...(existsSync(gguf) ? [] : ["-mu", `${repo}/${ggufName}`]),
-    "--chat-template-file", template,
+    "--chat-template-file", servedTemplate,
     "--no-prefill-assistant",
     "--alias", "plamo-3-translate",
     "-c", "65536",
@@ -177,11 +180,20 @@ async function start(size: string) {
   let server = await withLock(runningServer);
   if (server === undefined) {
     if (!existsSync(template)) await downloadTemplate(`${repo}/chat_template.jinja`, template, dir);
-    server = await withLock(async () => runningServer() ?? await launch(size, args));
+    server = await withLock(async () => {
+      const running = runningServer();
+      if (running !== undefined) return running;
+      await Bun.write(servedTemplate, prelude + readFileSync(template, "utf8"));
+      return launch(size, args);
+    });
   }
 
   if (server.size !== size || server.quant !== quant) {
     throw new Failure(`Already running ${server.size} ${server.quant} on port ${port} (pid ${server.pid}). To change the settings, run stop first.`);
+  }
+  // 起動中のサーバーは、書き換えたテンプレートを読み直さない。
+  if (server.prelude !== preludeHash) {
+    throw new Failure(`The server on port ${port} (pid ${server.pid}) was started by a different version of this repository. Run stop first.`);
   }
   if (!(await waitUntilListening(server.pid, gguf))) {
     await withLock(runningServer);

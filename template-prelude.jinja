@@ -1,0 +1,41 @@
+{#- serve.ts がモデルの chat_template.jinja の前につなぐ。KISS Translator の言語コードを、モデルカードにある 53 言語のコードに直す。 -#}
+{#- KISS のプラグインには変換表も条件での拒否も書けないので、サーバー側で行う。 -#}
+{%- set plamo_languages = [
+  'ja', 'en', 'zh-hans', 'zh-hant', 'ko', 'ar', 'az', 'be', 'bg', 'bn',
+  'ca', 'ceb', 'de', 'es', 'et', 'eu', 'fa', 'fr', 'gu', 'he',
+  'hi', 'hr', 'hu', 'hy', 'id', 'it', 'jv', 'ka', 'kk', 'km',
+  'lt', 'lv', 'ml', 'mr', 'ms', 'my', 'ne', 'nl', 'pa', 'pl',
+  'ru', 'si', 'sk', 'sl', 'sr', 'sw', 'ta', 'te', 'th', 'tl',
+  'ur', 'uz', 'vi'
+] -%}
+{%- macro plamo_code(lang) -%}
+  {%- set code = lang | lower -%}
+  {%- if code == 'zh-cn' -%}zh-hans
+  {%- elif code == 'zh-tw' -%}zh-hant
+  {%- elif code in plamo_languages -%}{{- code -}}
+  {%- else -%}{{- code.split('-')[0] -}}
+  {%- endif -%}
+{%- endmacro -%}
+{%- if target_lang is defined and target_lang not in ['auto', 'ja(easy)', 'ja-easy'] -%}
+  {#- 対応外のコードを渡すとモデルは HTTP 200 で別の言語を返すので、ここで止めて KISS にエラーを出させる。 -#}
+  {%- if plamo_code(target_lang) not in plamo_languages -%}
+    {{- raise_exception('PLaMo 3 Translate does not support target language: ' + target_lang) -}}
+  {%- endif -%}
+  {%- set target_lang = plamo_code(target_lang) -%}
+  {%- if target_lang == 'ja' and easy_japanese is defined and easy_japanese -%}
+    {%- set target_lang = 'ja-easy' -%}
+  {%- endif -%}
+{%- endif -%}
+{#- テンプレートは <|plamo: を含む本文を拒否するので、ゼロ幅スペースで切る。 -#}
+{%- set escaped = namespace(messages=[]) -%}
+{%- for message in messages -%}
+  {%- if message['role'] == 'user' and message['content'] is string and '<|plamo:' in message['content'] -%}
+    {%- set escaped.messages = escaped.messages + [{'role': 'user', 'content': message['content'] | replace('<|plamo:', '<​|plamo:')}] -%}
+  {%- else -%}
+    {%- set escaped.messages = escaped.messages + [message] -%}
+  {%- endif -%}
+{%- endfor -%}
+{%- set messages = escaped.messages -%}
+{%- if source_lang is defined and source_lang not in ['ja(easy)', 'ja-easy'] -%}
+  {%- set source_lang = plamo_code(source_lang) if plamo_code(source_lang) in plamo_languages else none -%}
+{%- endif -%}

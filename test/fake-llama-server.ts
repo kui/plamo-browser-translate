@@ -7,7 +7,7 @@ if (process.env.FAKE_EXIT_AFTER_MS) setTimeout(() => process.exit(1), Number(pro
 
 if (process.env.FAKE_EXIT_BEFORE_LOG) process.exit(1);
 
-await Bun.write(value("--log-file"), "fake llama-server started\n");
+await Bun.write(value("--log-file"), `fake llama-server started\n${await Bun.file(value("--chat-template-file")).text()}`);
 if (process.env.FAKE_EXIT_AFTER_LOG) process.exit(1);
 
 if (process.argv.includes("-mu")) {
