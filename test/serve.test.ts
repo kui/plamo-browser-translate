@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 
@@ -318,6 +318,29 @@ test("checkouts share the model in the home directory", async () => {
   expect(started.output).toContain("Listening on");
   expect(started.code).toBe(0);
   expect(existsSync(join(dir, "models"))).toBe(false);
+});
+
+test("start leaves a complete models directory as it is", async () => {
+  const model = join(modelsDir(), "plamo-3-translate-2b-GGUF");
+  const before = readdirSync(model);
+  expect((await serve(makeCheckout("a"), ["start"])).code).toBe(0);
+  expect(readdirSync(model)).toEqual(before);
+});
+
+test("servers of the same model on two ports keep their own template", async () => {
+  const old = makeCheckout("old");
+  writeFileSync(join(old, "template-prelude.jinja"), "old prelude");
+  const free = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const otherPort = String(free.port);
+  void free.stop(true);
+
+  const current = makeCheckout("a");
+  const [first, second] = await Promise.all([serve(old, ["start"], { PORT: otherPort }), serve(current, ["start"])]);
+  const otherLog = readFileSync(join(home, ".cache", "plamo-browser-translate", `${otherPort}.log`), "utf8");
+  await serve(old, ["stop"], { PORT: otherPort });
+  expect([first.code, second.code]).toEqual([0, 0]);
+  expect(otherLog).toContain("old prelude");
+  expect(readFileSync(logFile(), "utf8")).toContain(readFileSync(join(current, "template-prelude.jinja"), "utf8"));
 });
 
 test("MODELS_DIR replaces the model location", async () => {

@@ -23,6 +23,7 @@ const modelsDir = process.env.MODELS_DIR || join(stateDir, "models");
 const stateFile = join(stateDir, `${port}.json`);
 const prelude = readFileSync(join(import.meta.dir, "template-prelude.jinja"), "utf8");
 const preludeHash = Bun.hash(prelude).toString(16);
+const servedTemplate = join(stateDir, `${port}.jinja`);
 const lockDir = join(stateDir, `${port}.lock`);
 const logFile = join(stateDir, `${port}.log`);
 // ロックの中でするのは状態の確認とサーバーの起動だけ。保持したまま落ちた場合に備え、それより十分長く待って奪う。
@@ -157,7 +158,6 @@ async function start(size: string) {
   const ggufName = `plamo-3-translate-${size}-${quant}.gguf`;
   const gguf = join(dir, ggufName);
   const template = join(dir, "chat_template.jinja");
-  const servedTemplate = join(dir, "chat_template.with-prelude.jinja");
   const repo = `${hfEndpoint}/pfnet/plamo-3-translate-${size}-GGUF/resolve/main`;
   // GGUF に埋め込まれたテンプレートは古いので、同梱の chat_template.jinja を必ず使う（モデルカードの指示）。
   // -c は 4 スロットで割られる。1 スロット 16384 トークンあれば、長い段落でも入力と訳の両方が収まる。

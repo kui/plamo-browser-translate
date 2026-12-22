@@ -1,7 +1,7 @@
 // manifest.json を KISS Translator 本体のコードで読み込み、KISS と同じ経路で llama-server に翻訳させる。
 // 使い方: bun run verify             起動中のサーバーで翻訳する（URL で接続先を変える）
 //         bun run verify --offline   サーバーを使わず、送る内容だけを確かめる
-// KISS_REF に KISS Translator のタグやブランチを指定すると、その版で確かめる。
+// KISS_REF に KISS Translator のタグやブランチを指定すると、その版で確かめる。ブランチは毎回取得し直す。
 import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
@@ -31,7 +31,7 @@ process.env.NO_PROXY = [process.env.NO_PROXY, "127.0.0.1"].filter(Boolean).join(
 function cloneKiss(): string {
   const cache = join(import.meta.dir, "..", "node_modules", ".cache");
   const dir = join(cache, `kiss-translator-${kissRef.replaceAll("/", "-")}`);
-  if (existsSync(dir)) return dir;
+  if (existsSync(dir) && /^v\d/.test(kissRef)) return dir;
   mkdirSync(cache, { recursive: true });
   const temporary = `${dir}.${process.pid}`;
   const { exitCode } = Bun.spawnSync(
@@ -43,6 +43,7 @@ function cloneKiss(): string {
     rmSync(temporary, { recursive: true, force: true });
     process.exit(1);
   }
+  rmSync(dir, { recursive: true, force: true });
   renameSync(temporary, dir);
   return dir;
 }
@@ -141,7 +142,7 @@ if (!offline) {
     { from: "en", to: "zh-CN", text: "The weather is nice today.", ok: (s) => s.includes("气") && !hasKana(s) },
     { from: "auto", to: "zh-TW", text: "The weather is nice today.", ok: (s) => s.includes("氣") && !hasKana(s) },
     { from: "zh-CN", to: "ja", text: "今天天气很好。", ok: hasKana },
-    { from: "auto", to: "ja", text: "PLaMo uses <|plamo:tag|> and <|plamo:msg|> in its prompt format.", ok: (s) => hasKana(s) && s.includes("plamo:tag|>") && s.includes("plamo:msg|>") },
+    { from: "auto", to: "ja", text: "PLaMo uses <|plamo:tag|> and <|plamo:msg|> in its prompt format.", ok: (s) => hasKana(s) && s.includes("<\u200b|plamo:tag|>") && s.includes("<\u200b|plamo:msg|>") },
     { label: "ignore an unsupported source language", from: "pt", to: "ja", text: "Hoje o tempo está bom.", ok: hasKana },
     { from: "ja", to: "ja", text: "地震発生時には、速やかに安全な場所へ避難してください。", config: { easyJapanese: true }, ok: (s) => hasKana(s) && !s.includes("速やか") },
     { from: "auto", to: "en", text: "地震が起きました。", config: { easyJapanese: true }, ok: (s) => /[a-z]/i.test(s) && !hasKana(s) },
